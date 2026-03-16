@@ -1,17 +1,13 @@
-DPO = "dpo"
-GRPO = "grpo"
-INSTRUCT = "instruct"
+import glob
+import json
+import os
 import re
 from huggingface_hub import HfApi
-from transformers import AutoConfig
-import glob
 from safetensors.torch import load_file
+from transformers import AutoConfig, AutoTokenizer
 from pathlib import Path
+
 import torch
-import os
-import json
-import torch
-from transformers import AutoTokenizer
 
 MODEL_CONFIG = {
     "facebook/opt-1.3b": {"model_size": 1_300_000_000},
@@ -46,14 +42,23 @@ def is_reasoning_tokenizer(tokenizer: AutoTokenizer) -> bool:
 
 
 def get_model_architecture(model_path: str) -> str:
+    """Get the model architecture name, with special handling for gpt_oss."""
     try:
         config = AutoConfig.from_pretrained(model_path)
         architectures = config.architectures
         if len(architectures) > 1:
             return "Multiple architectures"
         return architectures[0].strip().lower()
-    except:
+    except Exception as e:
+        if "model type `gpt_oss`" in str(e):
+            return "gptossforcausallm"
         return "Unknown"
+
+
+def is_openai_model(model_name: str) -> bool:
+    """Check if the model is an OpenAI-style model (e.g. gpt_oss)."""
+    architecture = get_model_architecture(model_name)
+    return architecture.lower() == "gptossforcausallm"
 
 
 def get_use_liger(architecture: str) -> str:

@@ -4,128 +4,55 @@ Standalone script for text model training (InstructText, DPO, and GRPO)
 """
 
 import argparse
-import asyncio
 import copy
 import json
 import os
-import re
+import pathlib
 import shutil
-import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
-from state_manager import get_state, set_state
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.dirname(script_dir)
+sys.path.insert(0, script_dir)
 sys.path.append(project_root)
-
-import pathlib
 
 import lr_utils
 import train_cst
 import training_paths as train_paths
+from cmd_utils import extract_value_from_cmd, replace_args_in_cmd, run_cmd_with_log
 from core.models.utility_models import TaskType
 from dpo_config import get_training_json as get_dpo_training_json
 from grpo_config import get_training_json as get_grpo_training_json
-from instruct_config import get_training_json as get_instruct_training_json
 from grpo_env_config import get_training_json as get_env_training_json
-from transformers import AutoConfig
+from instruct_config import get_training_json as get_instruct_training_json
+from model_utility import is_openai_model
+from state_manager import get_state, set_state
+from training_utils import (
+    apply_oom_recovery,
+    build_wandb_env_vars,
+    reset_log_file,
+)
 
 
-def run_cmd_with_log(cmd: str, log_file_path: str, env_vars: dict = None):
-    # print(f"Running command: {cmd}", flush=True)
-    with open(log_file_path, "w") as log_file:
-        # Prepare environment variables
-        process_env = os.environ.copy()
-        if env_vars:
-            process_env.update(env_vars)
-
-        # Run the command, capturing stdout and stderr
-        process = subprocess.Popen(
-            cmd,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=process_env,
+def _get_task_config(task_type: str):
+    """Dispatch to the appropriate training config and tokenize command."""
+    if task_type in (TaskType.INSTRUCTTEXTTASK.value, TaskType.CHATTASK.value):
+        return (
+            get_instruct_training_json,
+            f"/workspace/axo_py/bin/python tokenize_instruct.py",
+            True,
         )
-
-        # Stream output to both console and log file
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            log_file.write(line)
-            log_file.flush()
-
-        # Wait for the process to complete
-        return_code = process.wait()
-
-        # Log the return code
-        log_file.write(f"\nProcess completed with return code: {return_code}\n")
-
-
-def replace_args_in_cmd(cmd: str, arg_name: str, arg_value: str):
-    match = re.search(f"(?P<p>--{arg_name}(\s+)([^\s]+))(\s+)", cmd)
-    if match:
-        left_index = match.start("p")
-        right_index = match.end("p")
-        return cmd[:left_index] + f" --{arg_name} {arg_value} " + cmd[right_index:]
-    else:
-        return None
-
-
-def extract_value_from_cmd(cmd: str, arg_name: str):
-    match = re.search(f"(?P<p>--{arg_name}(\s+)(?P<value>[^\s]+))(\s+)", cmd)
-    if match:
-        return match.group("value")
-    else:
-        return None
-
-
-def get_model_architecture(model_name: str) -> str:
-    try:
-        config = AutoConfig.from_pretrained(model_name)
-        architectures = config.architectures
-        if len(architectures) > 1:
-            return "Multiple architectures"
-        return architectures[0].strip().lower()
-    except Exception as e:
-        if "model type `gpt_oss`" in str(e):
-            return "GptOssForCausalLM"
-        return "Unknown"
-
-
-def is_openai_model(model_name: str) -> bool:
-    architecture = get_model_architecture(model_name)
-    if architecture.lower() == "gptossforcausallm":
-        return True
-    return False
-
-
-OOM_ERROR = "torch.OutOfMemoryError: CUDA out of memory"
-VLLM_OOM_ERROR = "ValueError: No available memory for the cache blocks"
-
-
-def get_error_type(log_path: str):
-    with open(log_path, "r") as f:
-        text = f.read()
-    if OOM_ERROR in text:
-        return OOM_ERROR
-    elif VLLM_OOM_ERROR in text:
-        return VLLM_OOM_ERROR
-    else:
-        return None
-
-
-def extract_output_dir(train_cmd: str) -> str:
-    match = re.search(r"--output_dir\s+(.*?)\s+", train_cmd)
-    if match:
-        return match.group(1)
-    else:
-        return None
+    if task_type == TaskType.DPOTASK.value:
+        return get_dpo_training_json, "python tokenize_dpo.py", True
+    if task_type == TaskType.GRPOTASK.value:
+        return get_grpo_training_json, "python tokenize_grpo.py", True
+    if task_type == TaskType.ENVIRONMENTTASK.value:
+        return get_env_training_json, "", False
+    raise ValueError(f"Task type {task_type} not supported")
 
 
 def run_training(
@@ -138,74 +65,26 @@ def run_training(
     wandb_mode: str = "offline",
     wandb_project: str = None,
     wandb_entity: str = None,
-):
-    for i in range(retries):
+) -> bool:
+    """Run training with OOM recovery retries and WandB logging."""
+    for attempt in range(retries):
         print(
-            f"************* Training attempt {i+1}/{retries} for task {task_id}*************",
+            f"************* Training attempt {attempt + 1}/{retries} for task {task_id}*************",
             flush=True,
         )
-        if i > 0:  # there was something wrong so we will reduce the batch_size
-            # first check if the training is OOM
-            if os.path.exists(log_path):
-                error_type = get_error_type(log_path)
-                if error_type == OOM_ERROR:
-                    current_batch_size = extract_value_from_cmd(
-                        train_cmd, "per_device_train_batch_size"
-                    )
-                    current_batch_size = int(current_batch_size)
-                    if current_batch_size > 1:
-                        new_batch_size = current_batch_size // 2
-                        print(
-                            f"Reducing batch size from {current_batch_size} to {new_batch_size}",
-                            flush=True,
-                        )
-                        train_cmd = replace_args_in_cmd(
-                            train_cmd,
-                            "per_device_train_batch_size",
-                            str(new_batch_size),
-                        )
-                        # print(f"New train command: {train_cmd}", flush=True)
-                    else:
-                        print(f"batch size is 1, cannot reduce further", flush=True)
-                        if task_type == TaskType.GRPOTASK.value:
-                            # disable vllm
-                            train_cmd = replace_args_in_cmd(
-                                train_cmd, "use_vllm", "False"
-                            )
-                            # print(f"disable VLLM {train_cmd}", flush=True)
-                elif error_type == VLLM_OOM_ERROR:
-                    if task_type == TaskType.GRPOTASK.value:
-                        print(f"VLLM OOM error, disable VLLM", flush=True)
-                        train_cmd = replace_args_in_cmd(train_cmd, "use_vllm", "False")
+        if attempt > 0:
+            train_cmd = apply_oom_recovery(train_cmd, log_path, task_type)
 
-        # empty the log file if it exists
         if os.path.exists(log_path):
-            with open(log_path, "w") as f:
-                f.write("STARTING TRAINING")
+            reset_log_file(log_path)
 
-        training_env_vars = {
-            "WANDB_MODE": wandb_mode,
-            "WANDB_RUN_ID": f"{task_id}_{expected_repo_name}",
-            "WANDB_NAME": f"{task_id}_{expected_repo_name}",
-        }
-        
-        # Add API key - wandb expects WANDB_API_KEY
-        # Check both WANDB_API_KEY and WANDB_TOKEN (for backwards compatibility)
-        wandb_token = os.environ.get("WANDB_API_KEY") or os.environ.get("WANDB_TOKEN")
-        if wandb_token:
-            training_env_vars["WANDB_API_KEY"] = wandb_token
-        
-        # Add project and entity for online mode
-        if wandb_mode == "online":
-            if wandb_project:
-                training_env_vars["WANDB_PROJECT"] = wandb_project
-            if wandb_entity:
-                training_env_vars["WANDB_ENTITY"] = wandb_entity
+        env_vars = build_wandb_env_vars(
+            task_id, expected_repo_name, wandb_mode, wandb_project, wandb_entity
+        )
+        run_cmd_with_log(train_cmd, log_path, env_vars=env_vars)
 
-        run_cmd_with_log(train_cmd, log_path, env_vars=training_env_vars)
-        # check if training is successfully here so we can break the loop; if output_dir contains file: "successs.txt" return true
         output_dir = extract_value_from_cmd(train_cmd, "output_dir")
-        if os.path.exists(os.path.join(output_dir, "success.txt")):
+        if output_dir and os.path.exists(os.path.join(output_dir, "success.txt")):
             return True
         time.sleep(5)
     return False
@@ -336,7 +215,6 @@ def main():
         )
     
     original_model_name = args.model
-    original_task_type = args.task_type
 
     for directory in train_cst.AXOLOTL_DIRECTORIES.values():
         os.makedirs(directory, exist_ok=True)
@@ -408,38 +286,18 @@ def main():
         "checking_mode": "first_time",
     }
 
-    if (
-        args.task_type == TaskType.INSTRUCTTEXTTASK.value
-        or args.task_type == TaskType.CHATTASK.value
-    ):
-        train_info = get_instruct_training_json(train_info)
-        tokenize_cmd = (
-            f"/workspace/axo_py/bin/python tokenize_instruct.py {request_path}"
-        )
-        train_cmd = train_info["run_cmd"]
-
-    elif args.task_type == TaskType.DPOTASK.value:
-        train_info = get_dpo_training_json(train_info)
-        tokenize_cmd = f"python tokenize_dpo.py {request_path}"
-        train_cmd = train_info["run_cmd"]
-
-    elif args.task_type == TaskType.GRPOTASK.value:
-        train_info = get_grpo_training_json(train_info)
-        tokenize_cmd = f"python tokenize_grpo.py {request_path}"
-        train_cmd = train_info["run_cmd"]
-
-    elif args.task_type == TaskType.ENVIRONMENTTASK.value:
-        train_info = get_env_training_json(train_info)
-        tokenize_cmd = ""
-        train_cmd = train_info["run_cmd"]
-    else:
-        raise ValueError(f"Task type {args.task_type} not supported")
+    get_training_json_fn, tokenize_prefix, needs_tokenize = _get_task_config(
+        args.task_type
+    )
+    train_info = get_training_json_fn(train_info)
+    train_cmd = train_info["run_cmd"]
+    tokenize_cmd = f"{tokenize_prefix} {request_path}".strip() if needs_tokenize else ""
 
     
     with open(request_path, "w") as f:
         json.dump(train_info, f, indent=4, ensure_ascii=False)
 
-    if not args.task_type == TaskType.ENVIRONMENTTASK.value:
+    if needs_tokenize:
         run_cmd_with_log(
             tokenize_cmd, os.path.join(ds_folder, f"tokenize_{args.task_id}.log")
         )
